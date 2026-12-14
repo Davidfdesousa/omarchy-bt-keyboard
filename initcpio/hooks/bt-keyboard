@@ -1,0 +1,58 @@
+#!/usr/bin/ash
+# Starts a private D-Bus system bus and bluetoothd (etc/initcpio/install/
+# bt-keyboard) so the paired keyboard reconnects while the unlock prompt waits,
+# and stops both before the switch to the real root, whose bluetooth.service
+# takes the keyboard over. Nothing here blocks the boot: both daemons run in
+# the background, and the prompt works with a wired keyboard either way.
+#
+# Logs stay in /run/bt-keyboard/ after boot (/run moves into the real root).
+
+run_hook() {
+  local run=/run/bt-keyboard lib=/usr/lib/bt-keyboard module debug='' i=0
+
+  mkdir -p "$run" /run/dbus
+
+  # The kernel cannot load these on demand here: bluetooth asks the crypto
+  # API for cmac and ecdh at pairing time, and bluetoothd opens /dev/uhid.
+  for module in btusb uhid hidp cmac ecdh_generic; do
+    modprobe -q "$module" 2>/dev/null
+  done
+
+  dbus-daemon --nofork --nopidfile --config-file="$lib/dbus.conf" \
+    >"$run/dbus.log" 2>&1 </dev/null &
+  echo $! >"$run/dbus.pid"
+
+  # bluetoothd quits if the bus is not there yet; give it up to 3 seconds.
+  while [ ! -S /run/dbus/system_bus_socket ] && [ "$i" -lt 30 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+
+  [ -e "$lib/debug" ] && debug=-d
+  DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+    /usr/lib/bluetooth/bluetoothd -n $debug -f "$lib/main.conf" \
+    >"$run/bluetoothd.log" 2>&1 </dev/null &
+  echo $! >"$run/bluetoothd.pid"
+}
+
+run_cleanuphook() {
+  local run=/run/bt-keyboard name pid i
+
+  # bluetoothd first, so it leaves the bus cleanly.
+  for name in bluetoothd dbus; do
+    pid=$(cat "$run/$name.pid" 2>/dev/null)
+    [ -n "$pid" ] || continue
+    kill "$pid" 2>/dev/null
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    rm -f "$run/$name.pid"
+  done
+
+  # The real root's dbus socket unit binds this path.
+  rm -f /run/dbus/system_bus_socket
+  rmdir /run/dbus 2>/dev/null
+}

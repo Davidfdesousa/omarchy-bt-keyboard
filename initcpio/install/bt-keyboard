@@ -1,0 +1,152 @@
+#!/bin/bash
+# Builds what one paired Bluetooth keyboard needs to type the disk unlock
+# passphrase into a busybox initramfs: the controller driver and its firmware,
+# a private D-Bus system bus, bluetoothd, and the pairing keys of that keyboard
+# alone. The runtime half is etc/initcpio/hooks/bt-keyboard.
+#
+# Configured by /etc/mkinitcpio.conf.d/zz-bt-keyboard.conf, which also places
+# the hook right before `encrypt`. Every problem here is a warning, never an
+# error: a kernel update must always get a bootable image, with or without the
+# keyboard at the prompt. (mkinitcpio counts any add_* function that returns
+# non-zero as a build error, so nothing below calls one that can fail on a
+# missing optional file.)
+
+build() {
+  local address=${BT_KEYBOARD_ADDRESS:-} adapter=${BT_KEYBOARD_ADAPTER:-}
+  local storage=/var/lib/bluetooth runtime=/usr/lib/bt-keyboard
+  local module firmware
+
+  if [[ " ${HOOKS[*]} " == *" systemd "* ]]; then
+    warning "bt-keyboard: runs in a busybox initramfs only; skipped next to the systemd hook"
+    return 0
+  fi
+  if [[ -z $address || -z $adapter ]]; then
+    warning "bt-keyboard: BT_KEYBOARD_ADDRESS or BT_KEYBOARD_ADAPTER is not set; skipped"
+    return 0
+  fi
+  if [[ ! -f $storage/$adapter/$address/info ]]; then
+    warning "bt-keyboard: no pairing for %s on adapter %s; skipped (pair it again and rebuild)" "$address" "$adapter"
+    return 0
+  fi
+  if [[ ! -x /usr/lib/bluetooth/bluetoothd ]] || ! type -P dbus-daemon >/dev/null; then
+    warning "bt-keyboard: bluetoothd or dbus-daemon is missing; skipped"
+    return 0
+  fi
+
+  # Kernel side. uhid carries Bluetooth LE (HID over GATT) keyboards such as
+  # the MX Keys Mini; hidp carries classic ones. LE pairing needs cmac and
+  # ecdh, which the bluetooth module asks the crypto API for at run time, so
+  # no module dependency pulls them in. The keyboard hook already brings the
+  # HID drivers (hid-generic, hid-logitech-hidpp, ...).
+  map add_module 'bluetooth?' 'btusb?' 'uhid?' 'hidp?' 'cmac?' 'ecdh_generic?'
+  for module in "${BT_KEYBOARD_MODULES[@]}"; do
+    add_module "$module?"
+  done
+
+  # Firmware the running system loaded for the controller, recorded by
+  # install.sh from the kernel log. Drivers such as btintel do not declare
+  # every file their newer chips load.
+  for firmware in "${BT_KEYBOARD_FIRMWARE[@]}"; do
+    if bt_keyboard_has_firmware "$firmware"; then
+      add_firmware "$firmware"
+    else
+      warning "bt-keyboard: firmware '%s' not found; the controller may not start at the prompt" "$firmware"
+    fi
+  done
+
+  # Userspace: a private system bus for bluetoothd only. Its configuration
+  # names no user and no group, but dbus-daemon still looks up the account it
+  # runs as, and without one it answers no client ("Could not get password
+  # database information for UID of current process"). The image gets a
+  # root-only account: no password hash, no other users, no shadow file.
+  add_binary dbus-daemon
+  add_binary /usr/lib/bluetooth/bluetoothd
+  bt_keyboard_add_root_account
+
+  printf '%s\n' \
+    '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"' \
+    ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">' \
+    '<busconfig>' \
+    '  <type>system</type>' \
+    '  <listen>unix:path=/run/dbus/system_bus_socket</listen>' \
+    '  <auth>EXTERNAL</auth>' \
+    '  <policy context="default">' \
+    '    <allow user="*"/>' \
+    '    <allow own="*"/>' \
+    '    <allow send_destination="*"/>' \
+    '    <allow receive_sender="*"/>' \
+    '  </policy>' \
+    '</busconfig>' | add_file - "$runtime/dbus.conf" 644
+
+  printf '%s\n' \
+    '[General]' \
+    'ControllerMode = dual' \
+    '' \
+    '[Policy]' \
+    'AutoEnable = true' \
+    'ReconnectAttempts = 7' | add_file - "$runtime/main.conf" 644
+
+  # A throwaway machine ID: libdbus wants one, and the real one stays off the
+  # unencrypted ESP.
+  tr -d '-' </proc/sys/kernel/random/uuid | add_file - /var/lib/dbus/machine-id 444
+
+  if [[ ${BT_KEYBOARD_DEBUG:-no} == yes ]]; then
+    add_file /dev/null "$runtime/debug" 644
+  fi
+
+  # The pairing of this one keyboard (its keys, and the GATT cache that lets an
+  # LE keyboard reconnect without discovering its services again), plus the
+  # adapter's own settings. Nothing from other paired devices.
+  add_dir "$storage" 700
+  add_dir "$storage/$adapter" 700
+  if [[ -f $storage/$adapter/settings ]]; then
+    add_file "$storage/$adapter/settings"
+  fi
+  add_full_dir "$storage/$adapter/$address"
+  if [[ -f $storage/$adapter/cache/$address ]]; then
+    add_file "$storage/$adapter/cache/$address"
+  fi
+
+  add_runscript
+}
+
+# Puts root in the image's /etc/passwd and /etc/group, creating them or
+# appending to what another hook already added. glibc reads both without an
+# nsswitch.conf.
+bt_keyboard_add_root_account() {
+  local name line
+
+  for name in passwd group; do
+    case $name in
+      passwd) line='root:x:0:0:root:/root:/bin/sh' ;;
+      group) line='root:x:0:' ;;
+    esac
+    if [[ ! -e $BUILDROOT/etc/$name ]]; then
+      printf '%s\n' "$line" | add_file - "/etc/$name" 644
+    elif ! grep -q '^root:' "$BUILDROOT/etc/$name"; then
+      printf '%s\n' "$line" >>"$BUILDROOT/etc/$name"
+    fi
+  done
+}
+
+# Whether a firmware file (any compression) is on disk, looked up the way
+# add_firmware does, so add_firmware is only called when it can succeed.
+bt_keyboard_has_firmware() {
+  local fwpath
+
+  for fwpath in "${_d_fwpath[@]:-/usr/lib/firmware}"; do
+    compgen -G "$fwpath/$1?(.*)" >/dev/null && return 0
+  done
+  return 1
+}
+
+help() {
+  cat <<HELPEOF
+This hook starts bluetoothd in a busybox initramfs so one paired Bluetooth
+keyboard (BT_KEYBOARD_ADDRESS on BT_KEYBOARD_ADAPTER) can type the disk unlock
+passphrase. Place it right before 'encrypt'. It copies that keyboard's pairing
+keys into the image, which lives on the unencrypted ESP.
+HELPEOF
+}
+
+# vim: set ft=sh ts=2 sw=2 et:
